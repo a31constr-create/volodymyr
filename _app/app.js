@@ -85,6 +85,11 @@ const ICON = {
   link: sv('<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>'),
   flip: sv('<path d="M12 3v18" stroke-dasharray="2 2"/><path d="M9 6L3 18h6zM15 6l6 12h-6z"/>'),
   x: sv('<path d="M6 6l12 12M18 6L6 18"/>'),
+  // нотатки конструктора: листок с загнутым углом и строками
+  note: sv('<path d="M5 3h10l4 4v14H5z"/><path d="M15 3v4h4M8 11h8M8 14.5h8M8 18h5"/>'),
+  prev: sv('<path d="M15 5l-7 7 7 7"/>'),
+  next: sv('<path d="M9 5l7 7-7 7"/>'),
+  list: sv('<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.2" fill="currentColor"/><circle cx="4.5" cy="12" r="1.2" fill="currentColor"/><circle cx="4.5" cy="18" r="1.2" fill="currentColor"/>'),
   full: sv('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
   unfull: sv('<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>'),
 };
@@ -139,6 +144,7 @@ document.body.insertAdjacentHTML('beforeend', `
   <p>📱 iPhone: «Поділитися» → «На екран „Додому“» — модель відкриватиметься на весь екран, без рядка браузера</p>
   <small>торкніться, щоб закрити</small></div>
 <div id="nfind"><div class="nfr"><input id="nq" type="search" inputmode="numeric" autocomplete="off" placeholder="номер деталі, напр. 225"><button id="nx" class="ic"></button></div><div id="nres"></div></div>
+<div id="nnote"><div class="nnh"><button id="nnPrev" class="ic"></button><span id="nnK"></span><button id="nnNext" class="ic"></button><button id="nnList" class="ic"></button><button id="nnX" class="ic"></button></div><div id="nnCur"></div><div id="nnAll"></div></div><div id="nmarks"></div>
 <div id="pdw"><canvas id="pdc"></canvas><div class="pdh"><div class="pdn"><b></b><small></small></div><button id="pdFlip" class="ic"></button><button id="pdClr" class="ic"></button><button id="pdX" class="ic"></button></div><div class="pdt"></div></div>
 <div id="bar">
   <button id="bShowAll" style="display:none">показати все</button>
@@ -1035,11 +1041,12 @@ function stepSel(i) {
 }
 function paint() {
   if (findHi >= 0 && !(selNode === null && selSet.length === 1 && selSet[0] === findHi && !selMany.length && !selOne.length)) findOff();
+  if (NOTE.on) notePick();
   const on = new Set(selSet);
   parts.forEach((p, i) => {
     for (const m of p.meshes) {
       if (drawOn && m.userData.mat) { if (!m.userData.glass) m.material = on.has(i) ? DRAW_SEL : DRAW_MAT; continue; }
-      if (i === findHi) continue;                          // найденная поиском — свой сплошной цвет (findLook)
+      if (i === findHi || p.noteOn) continue;              // найденная поиском / с заметкой — свой сплошной цвет (findLook, noteLook)
       if (m.userData.led && LED.on) continue;              // горящая лента — своим светом
       m.material.emissive.setHex(on.has(i) ? 0x2b6cb0 : 0x000000);
       m.material.emissiveIntensity = on.has(i) ? 0.45 : 0;
@@ -2053,6 +2060,68 @@ function softWalls(segs, floor, fy, grp) {
   }
   return top;
 }
+// выпуклый многоугольник: оставить часть, где f(p) <= 0 (f — линейная)
+function clipLin(poly, f) {
+  const out = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length], fa = f(a), fb = f(b);
+    if (fa <= 0) out.push(a);
+    if ((fa <= 0) !== (fb <= 0)) { const t = fa / (fa - fb); out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]); }
+  }
+  return out;
+}
+// высота ската над точкой плана (x, z)
+function roofY(R, q) { return (R.c - R.n.x * q.x - R.n.z * q.z) / R.n.y; }
+// скат над точкой плана: внутри его следа в плане или ближе 60 мм к краю (фронтон стоит ровно по краю ската)
+function roofNear(R, q) {
+  const x = q.x, z = q.z, pl = R.plan; let inside = false, dmin = 1e9;
+  for (let i = 0, j = pl.length - 1; i < pl.length; j = i++) {
+    const [xi, zi] = pl[i], [xj, zj] = pl[j];
+    if ((zi > z) !== (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi) inside = !inside;
+    const ex = xj - xi, ez = zj - zi, L2 = ex * ex + ez * ez || 1, t = Math.max(0, Math.min(1, ((x - xi) * ex + (z - zi) * ez) / L2));
+    dmin = Math.min(dmin, Math.hypot(x - xi - ex * t, z - zi - ez * t));
+  }
+  return inside || dmin < 60;
+}
+function roofPlanes(segs, cen, fy, grp) {
+  const J = 12, TOL = 30, roofs = [];
+  const touch = (a, b) => a.A.distanceTo(b.A) < J || a.A.distanceTo(b.B) < J || a.B.distanceTo(b.A) < J || a.B.distanceTo(b.B) < J;
+  for (const s of segs) {
+    if (s.hor || s.kind !== 'black') continue;
+    const dd = s.B.clone().sub(s.A); if (Math.hypot(dd.x, dd.z) < 100 || Math.abs(dd.y) < 100) continue;   // косая: и вбок, и вверх
+    const low = s.A.y < s.B.y ? s.A : s.B;
+    for (const h of segs) {
+      if (!h.hor || h.kind !== 'black' || h === s) continue;
+      if (low.distanceTo(h.A) > J && low.distanceTo(h.B) > J) continue;
+      const hd = h.B.clone().sub(h.A); if (hd.length() < 200) continue;
+      const n = hd.normalize().cross(dd.clone().normalize());
+      if (n.length() < 0.3) continue; n.normalize();
+      if (Math.abs(n.y) < 0.05) continue;                   // вертикальная плоскость — стена, не скат
+      const c = n.dot(h.A);
+      if (roofs.some(R => Math.abs(R.n.dot(n)) > 0.995 && Math.abs(R.n.dot(h.A) - R.c) < TOL)) continue;
+      // линии ската: сцепленные концами, обоими концами в плоскости
+      const inP = t => Math.abs(n.dot(t.A) - c) < TOL && Math.abs(n.dot(t.B) - c) < TOL;
+      const comp = [h], seen = new Set([h]);
+      for (let k = 0; k < comp.length; k++) for (const t of segs) if (!seen.has(t) && inP(t) && touch(comp[k], t)) { seen.add(t); comp.push(t); }
+      const u = h.B.clone().sub(h.A).normalize(), v = n.clone().cross(u).normalize(), o = h.A.clone();
+      const pts = []; for (const t of comp) pts.push(t.A, t.B);
+      const hull = hull2(pts.map(p => { const w = p.clone().sub(o); return [w.dot(u), w.dot(v)]; }));
+      if (hull.length < 3) continue;
+      let area = 0; for (let i = 0; i < hull.length; i++) { const a = hull[i], b = hull[(i + 1) % hull.length]; area += a[0] * b[1] - b[0] * a[1]; }
+      if (Math.abs(area) / 2 < 0.2e6) continue;             // меньше 0,2 м² — не скат
+      const P3 = hull.map(hp => o.clone().addScaledVector(u, hp[0]).addScaledVector(v, hp[1]));
+      // лицом в комнату (материал стен виден только с лица — как стены, смотрим изнутри)
+      const inward = n.clone().multiplyScalar(Math.sign(n.dot(new THREE.Vector3(cen.x, fy + 1200, cen.z)) - c) || 1);
+      let q = P3; if (q[1].clone().sub(q[0]).cross(q[2].clone().sub(q[0])).dot(inward) < 0) q = q.slice().reverse();
+      const tri = []; for (let i = 1; i + 1 < q.length; i++) tri.push(q[0], q[i], q[i + 1]);
+      const g = new THREE.BufferGeometry().setFromPoints(tri); g.computeVertexNormals();
+      const m = new THREE.Mesh(g, ROOM_MAT.wall); m.renderOrder = -1; grp.add(m);
+      ROOM.surfs.push({ m, kind: 'wall', n: inward.clone(), p: q[0].clone(), g: grp });
+      roofs.push({ n, c, pts: P3, plan: hull2(P3.map(p => [p.x, p.z])) });
+    }
+  }
+  return roofs;
+}
 // низ и верх проёма — одна рамка: в одном месте стены вертикаль от низа до верха, из кусков (фартук делит её); от низа, а не от пола
 function isFramed(P, mids) {
   return P.verts.some(v => {
@@ -2118,7 +2187,8 @@ function buildRoom() {
       if (!(s.kind === 'black' || s.kind === 'yellow') || Math.abs(s.B.y - s.A.y) < 10) continue;   // фартук делит вертикаль рамки окна на куски (059)
       for (const P of planes) {
         if (offOf(P, s.A) > 40 || offOf(P, s.B) > 40) continue;
-        P.verts.push({ u: (s.A.clone().setY(0).sub(P.o).dot(P.d) + s.B.clone().setY(0).sub(P.o).dot(P.d)) / 2, y0: Math.min(s.A.y, s.B.y), y1: Math.max(s.A.y, s.B.y) });
+        const uA = s.A.clone().setY(0).sub(P.o).dot(P.d), uB = s.B.clone().setY(0).sub(P.o).dot(P.d);
+        P.verts.push({ u: (uA + uB) / 2, y0: Math.min(s.A.y, s.B.y), y1: Math.max(s.A.y, s.B.y), st: Math.abs(uA - uB) < 30 });
       }
     }
     for (const s of segs) {
@@ -2136,18 +2206,31 @@ function buildRoom() {
     // замер без верхней чёрной / красной линии (другая контора, 19.11, трибуна 002_11) — стены строятся иначе, см. softWalls
     const softLayer = !segs.some(s => s.hor && (s.kind === 'black' || s.kind === 'red' || s.kind === 'green') && Math.min(s.A.y, s.B.y) > fy + 100);
     if (softLayer) { const t = softWalls(segs, floor, fy, grp); if (t !== null) { cyAll = t; gotTop = true; } }
+    // Скаты мансарды (Алексей 30.11, 062_9 гардеробная 2 пов): косая чёрная линия, поднимающаяся от конца горизонтальной
+    // чёрной (верх стенки под скатом), задаёт плоскость ската; форма — оболочка сцепленных линий в этой плоскости (конёк,
+    // изломы стен). Стены под скатом обрезаются им сверху (фронтон — трапецией, раньше — прямоугольник до горизонтальных
+    // линий или ничего). Замер без верхних линий (softWalls) — как был.
+    const roofs = softLayer ? [] : roofPlanes(segs, cen, fy, grp);
+    for (const R of roofs) for (const q of R.pts) pb.expandByPoint(q);
+    ROOM.roofs = (ROOM.roofs || 0) + roofs.length;
     for (const P of planes) {
       if (softLayer) break;
       const us = [...new Set(P.lines.flatMap(l => [Math.round(l.u0), Math.round(l.u1)]))].sort((a, b) => a - b);
       const mid = P.o.clone().addScaledVector(P.d, ((us[0] || 0) + (us[us.length - 1] || 0)) / 2).setY(fy), nIn = cen.clone().setY(fy).sub(mid);
       const perp = new THREE.Vector3(-P.d.z, 0, P.d.x), inward = perp.multiplyScalar(Math.sign(perp.dot(nIn)) || 1);
       const tri = [];
+      // скаты над куском стены ua…ub: высота ската вдоль стены — прямая y = a + b·u
+      const roofsOver = (ua, ub) => roofs.filter(R => roofNear(R, P.o.clone().addScaledVector(P.d, (ua + ub) / 2)))
+        .map(R => { const y = u => roofY(R, P.o.clone().addScaledVector(P.d, u)); const a = y(0); return { a, b: y(1) - a }; });
+      const roofTop = (ua, ub) => { const rs = roofsOver(ua, ub); return rs.length ? Math.max(...rs.map(r => Math.max(r.a + r.b * ua, r.a + r.b * ub))) : null; };
       const quad = (ua, ub, y0, y1) => {
-        const A = P.o.clone().addScaledVector(P.d, ua), B = P.o.clone().addScaledVector(P.d, ub);
-        let q = [A.clone().setY(y0), B.clone().setY(y0), B.clone().setY(y1), A.clone().setY(y1)];
-        if (q[1].clone().sub(q[0]).cross(q[3].clone().sub(q[0])).dot(inward) < 0) q = [q[0], q[3], q[2], q[1]];
-        tri.push(q[0], q[1], q[2], q[0], q[2], q[3]);
-        pb.expandByPoint(A); pb.expandByPoint(B);
+        let poly = [[ua, y0], [ub, y0], [ub, y1], [ua, y1]];
+        for (const r of roofsOver(ua, ub)) poly = clipLin(poly, p => p[1] - (r.a + r.b * p[0]));
+        if (poly.length < 3) return;
+        let q = poly.map(([u, y]) => P.o.clone().addScaledVector(P.d, u).setY(y));
+        if (q[1].clone().sub(q[0]).cross(q[q.length - 1].clone().sub(q[0])).dot(inward) < 0) q = q.reverse();
+        for (let i = 1; i + 1 < q.length; i++) tri.push(q[0], q[i], q[i + 1]);
+        pb.expandByPoint(P.o.clone().addScaledVector(P.d, ua)); pb.expandByPoint(P.o.clone().addScaledVector(P.d, ub));
       };
       // полосы: сначала высота каждой (потолок), полосе без своей линии потолка — высота соседней (030_6: 13 мм у угла между
       // концами потолков 2610 и 2689 — стены там не было, белая полоса на всю высоту)
@@ -2163,6 +2246,8 @@ function buildRoom() {
           const clean = hs.filter(l => l.kind === 'black' && l.y > top - 250 && l.y < top - 5);   // чистовой потолок под черновым
           if (hs[hs.length - 1].kind === 'red' && clean.length) top = clean[clean.length - 1].y;
         }
+        // под скатом стена доходит до ската (обрежет quad), горизонтальные линии ниже — проёмы, если это рамка
+        const rt = roofTop(ua, ub); if (rt !== null && (top === null || rt > top)) top = rt;
         cells.push({ ua, ub, onFloor: cov.some(l => l.floor), onRed: cov.some(l => l.low), hs, top, rawTop });
       }
       cells.forEach((c, k) => {
@@ -2178,7 +2263,13 @@ function buildRoom() {
         if (midsRaw.length >= 2 && mids.length < 2 && isFramed(P, midsRaw)) { mids = midsRaw; top = c.rawTop; }
         // окно — только настоящая рамка: низ и верх соединены хотя бы одной вертикалью в плоскости стены (Алексей 30.10)
         const framed = mids.length >= 2 && isFramed(P, mids);
-        if (c.onFloor) {
+        // окно до потолка / ската (Алексей 01.12, 062_10 — окно во фронтоне): верхней линии нет, есть низ и от ОБОИХ его концов
+        // вверх стоячие вертикали (не косые) — вырез от низа до верха стены
+        const lo = mids.length === 1 ? mids[0] : null;
+        const upAt = u => P.verts.some(v => v.st && Math.abs(v.u - u) < 40 && Math.abs(v.y0 - lo.y) < 30 && v.y1 - lo.y > 300);
+        const openTop = !framed && lo && lo.y > fy + 150 && upAt(lo.u0) && upAt(lo.u1);   // низкая черта (037_1: 39 мм) — не подоконник
+        if (c.onFloor && openTop) { quad(ua, ub, fy, lo.y); P.wins.push({ ua, ub, y0: lo.y, y1: top, open: true }); }
+        else if (c.onFloor) {
           if (framed) { quad(ua, ub, fy, mids[0].y); quad(ua, ub, mids[1].y, top); P.wins.push({ ua, ub, y0: mids[0].y, y1: mids[1].y }); }   // окно
           else quad(ua, ub, fy, top);
         } else if (mids.length) quad(ua, ub, mids[0].y, top);                                     // над проёмом двери
@@ -2215,6 +2306,7 @@ function buildRoom() {
           ROOM.surfs.push({ m: mq, kind: 'wall', n, p: q[0].clone(), g: grp });
         };
         rv([at(w.ua, 0, w.y0), at(w.ub, 0, w.y0), at(w.ub, D, w.y0), at(w.ua, D, w.y0)], new THREE.Vector3(0, 1, 0));    // низ (подоконник)
+        if (w.open) continue;   // окно до потолка / ската: только подоконник (верх — сам скат, бок по плоской высоте вылез бы за него)
         rv([at(w.ua, 0, w.y1), at(w.ub, 0, w.y1), at(w.ub, D, w.y1), at(w.ua, D, w.y1)], new THREE.Vector3(0, -1, 0));   // верх
         for (const [ue, sgn] of [[w.ua, 1], [w.ub, -1]]) {
           if (!deep.some(x => Math.abs(x.u - ue) < 40)) continue;                                                       // бок — только с линией
@@ -2231,15 +2323,21 @@ function buildRoom() {
         const along = side === 'x0' || side === 'x1' ? Math.abs(P.d.z) > 0.99 : Math.abs(P.d.x) > 0.99;
         if (!along) return false;
         const c = side === 'x0' ? x0 : side === 'x1' ? x1 : side === 'z0' ? z0 : z1, v = side[0] === 'x' ? P.o.x : P.o.z;
-        return Math.abs(v - c) < 120;
+        return Math.abs(v - c) < 200;   // линия пола заходит в проём двери на глубину откоса (062_10: 139 мм) — стена всё равно есть
       });
       const open = { x0: !walled('x0'), x1: !walled('x1'), z0: !walled('z0'), z1: !walled('z1') };
       // Пол не уже мебели (Алексей 19.11, трибуна 002_11: линии пола замера — узкая полоска 400 мм, трибуна вылезала за край):
       // где стены нет, пол идёт за мебель ещё на полметра и там тает; вдоль стены — до стены, как было
-      const MARG = 500, fb = new THREE.Box3(), inv = root.matrixWorld.clone().invert(), bb = new THREE.Box3(), mm = new THREE.Matrix4();
+      // матрица модели — обновить ДО обратной: иначе обратная от старой (без центровки) и мебель «съезжала» на полмодели —
+      // пол уходил в одну сторону в полтора раза дальше (Алексей 01.12, 062_10: пол до x 2699 при стене на 0)
       root.updateMatrixWorld(true);
+      const MARG = 500, fb = new THREE.Box3(), inv = root.matrixWorld.clone().invert(), bb = new THREE.Box3(), mm = new THREE.Matrix4();
       for (const p of parts) {
         if (p.isL || !p.meshes) continue;
+        // слои помещения (коммуникации: розетки, трубы, подрозетники) — не мебель: на 030_6 «Объект_1» в 6 м от комнаты тянул пол
+        // (страницы до 21.11 без списка слоёв помещения — по имени «коммуникации»)
+        const topNm = p.h && p.h.length ? M.names[p.h[p.h.length - 1]] || '' : '';
+        if (isRoomL(topNm) || (!M.rooml && /ком+ун[иі]к/i.test(topNm))) continue;
         for (const m of p.meshes) { const g = m.geometry; if (!g.boundingBox) g.computeBoundingBox(); fb.union(bb.copy(g.boundingBox).applyMatrix4(mm.multiplyMatrices(inv, m.matrixWorld))); }
       }
       const ext = { x0: false, x1: false, z0: false, z1: false };
@@ -3175,7 +3273,7 @@ cv.addEventListener('pointermove', e => {
 cv.addEventListener('pointerup', e => {
   if (e.pointerType === 'touch') { touchUp(e); return; }
   const d = drag; drag = null;
-  if (drawOn) cv.style.cursor = snapTool() ? 'none' : 'default';
+  if (drawOn) cv.style.cursor = toolCur('default');
   if (d && d.press && drawOn) { pressUp(d); return; }
   if (!d || Math.abs(e.clientX - d.x0) > 4 || Math.abs(e.clientY - d.y0) > 4) return;
   // креслення с инструментом: левая — точка, правая — закончить цепочку (габаритный и «без инструмента» — выделение, как обычно)
@@ -3247,7 +3345,7 @@ addEventListener('resize', () => { rend.setSize(innerWidth, innerHeight); layout
 function mode(m) {
   if (drawOn) return;                                       // в кресленні материалы свои, показ не переключается
   curMode = m;
-  for (const p of parts) if (p !== parts[findHi]) for (const x of p.meshes) {
+  for (const p of parts) if (p !== parts[findHi] && !p.noteOn) for (const x of p.meshes) {
     const mt = x.material, b = mt.userData.base || mt;   // стекло остаётся прозрачным и в обычном режиме
     // «линии»: детали не рисуются, но закрывают собой то, что за ними (для светлых скрытых линий);
     // чуть отодвинуты вглубь, чтобы рёбра на их же поверхности считались видимыми
@@ -3280,6 +3378,13 @@ function findOff() {
   if (findHi < 0) return;
   findLook(false); findHi = -1; mode(findPrev);
 }
+// Заметки конструктора (Алексей 30.11): поле «Заметки» детали / сборочной единицы / проекта из Базиса. Кнопка спрятана в
+// окошке «вигляд» (заказчик туда не полезет, монтажнику показать) — пункт есть, только если в выгрузке заметки есть.
+// Включил: модель полупрозрачная, детали с заметками — оранжевые сквозь всё, на них номера; панель — текст заметки,
+// ◀ ▶ по очереди, «список» — все сразу. Касание детали с заметкой — её заметка в панели.
+const NOTE = { on: false, list: [], cur: -1, set: new Set(), prev: 1 };
+const NOTE_MAT = new THREE.MeshBasicMaterial({ color: 0xff7a00, side: THREE.DoubleSide, depthTest: false, depthWrite: false, transparent: true, opacity: 0.85 });
+const NOTE_CUR = new THREE.MeshBasicMaterial({ color: 0xc81e00, side: THREE.DoubleSide, depthTest: false, depthWrite: false, transparent: true, opacity: 1 });   // текущая — темнее и поверх
 function setIcon(id, key) { const b = $(id); if (b) b.innerHTML = ICON[key]; }
 
 // ---------------- окошко выбора рядом с кнопкой ----------------
@@ -3315,6 +3420,7 @@ function modeItems() {
     { icon: 'hw', label: 'фурнітура', on: showF, keep: true, act: () => { showF = !showF; applyVis(); renderTree(); } },
     { icon: 'prof', label: 'профілі', on: showB, keep: true, act: () => { showB = !showB; applyVis(); renderTree(); } },
     { icon: 'lines', label: 'відрізки', on: showL, keep: true, act: () => { showL = !showL; applyVis(); renderTree(); } });
+  if (NOTE.list.length) it.push('-', { icon: 'note', label: 'нотатки (' + NOTE.list.length + ')', on: NOTE.on, act: () => noteSet(!NOTE.on) });
   return it;
 }
 function camItems() {
@@ -3425,7 +3531,7 @@ function wire() {
     b.addEventListener('pointerleave', () => clearTimeout(t));
     b.addEventListener('contextmenu', e => { e.preventDefault(); clearTimeout(t); clearDims(); }); }
   $('bShowAll').onclick = showAll;
-  wireHintFade(); wireFind(); wirePd(); wireFull(); wireLed(); wireRoom();
+  wireHintFade(); wireFind(); wirePd(); wireFull(); wireLed(); wireRoom(); wireNotes();
   // какая это модель и когда выгружена — одной строкой вверху структуры (на экране места не занимает; Алексей 30.10)
   { const t = /^\d{4}-\d\d-\d\d \d\d:\d\d/.test(M.date || '') ? new Date(M.date.replace(' ', 'T') + 'Z') : null;   // выгрузка пишет время по Гринвичу
     const z = n => String(n).padStart(2, '0');
@@ -3761,7 +3867,8 @@ function cutApply(i, r) {
   if (r.kept) { CUT.kept = (CUT.kept || 0) + 1; console.warn('вырез пропущен, деталь', i, Math.round(r.kept[0] / 1e4) / 100, '→', Math.round(r.kept[1] / 1e4) / 100); return; }
   // куски с одним материалом — в один (как было)
   const byMat = new Map();
-  for (const o of r.out) { const mt = (ms[o.k] || ms[0]).material; if (!byMat.has(mt)) byMat.set(mt, []); byMat.get(mt).push(o); }
+  // настоящий материал детали, а не подсветка поиска / заметок (вырез мог прийти, пока она горит)
+  for (const o of r.out) { const m0 = ms[o.k] || ms[0], mt = m0.userData.noteMat || m0.userData.findMat || m0.material; if (!byMat.has(mt)) byMat.set(mt, []); byMat.get(mt).push(o); }
   const old = new Set(ms);
   for (const m of ms) { p.g.remove(m); const k2 = picks.indexOf(m); if (k2 >= 0) picks.splice(k2, 1); }
   const keep = p.meshes.filter(m => !old.has(m)); p.meshes.length = 0; p.meshes.push(...keep);
@@ -3774,6 +3881,8 @@ function cutApply(i, r) {
     g.setAttribute('position', new THREE.BufferAttribute(cat('P'), 3)); g.setAttribute('normal', new THREE.BufferAttribute(cat('N'), 3)); g.setAttribute('uv', new THREE.BufferAttribute(cat('U'), 2));
     g.computeBoundingBox();
     const m = new THREE.Mesh(g, mt); m.userData.idx = i; p.g.add(m); p.meshes.push(m); picks.push(m);
+    if (p.noteOn) { m.userData.noteMat = mt; m.material = NOTE_MAT; m.renderOrder = 19; }
+    else if (i === findHi) { m.userData.findMat = mt; m.material = FIND_MAT; m.renderOrder = 20; }
   }
   for (const m of old) m.geometry.dispose();
   pdHwMemo.delete(i); pdHwEdgeMemo.delete(i);
@@ -3794,16 +3903,56 @@ function kelvinColor(K) {
   const k = K / 100, r = k <= 66 ? 255 : 329.7 * Math.pow(k - 60, -0.1332), g = k <= 66 ? 99.47 * Math.log(k) - 161.1 : 288.1 * Math.pow(k - 60, -0.0755), b = k >= 66 ? 255 : k <= 19 ? 0 : 138.5 * Math.log(k - 10) - 305;
   const c = v => Math.max(0, Math.min(255, v)) / 255; return new THREE.Color().setRGB(c(r), c(g), c(b), THREE.SRGBColorSpace);
 }
+// цветная лента — словом в названии материала: Red / Green / Blue (Алексей 01.12); «RGB» — по-прежнему колесо
+const LED_NAMED = { red: [255, 40, 25], green: [40, 255, 70], blue: [45, 95, 255] };
 function ledKind(name) {
-  const K = /(\d{4})\s*(?:-\s*\d{4}\s*)?[kк]/i.exec(name);
-  return { cob: /\bcob\b|neon/i.test(name), rgb: /rgb/i.test(name), col: kelvinColor(K ? +K[1] : 4000) };
+  const K = /(\d{4})\s*(?:-\s*\d{4}\s*)?[kк]/i.exec(name), w = /(?:^|[^a-z])(red|green|blue)(?![a-z])/i.exec(name);
+  const col = w ? new THREE.Color().setRGB(...LED_NAMED[w[1].toLowerCase()].map(v => v / 255), THREE.SRGBColorSpace) : kelvinColor(K ? +K[1] : 4000);
+  return { cob: /\bcob\b|neon/i.test(name), rgb: !w && /rgb/i.test(name), col };
+}
+// лента по материалу — тот же признак, что у расчёта трансформаторов: LED / Neon / COB + ватты + вольты в имени. Так находится и
+// гибкая лента телом по траектории без блока «Led лента» (барная стойка River Padel 002_1, Алексей 01.12)
+const ledMatName = p => M.mnames && M.objs[p.i] && M.objs[p.i].mn !== undefined ? String(M.mnames[M.objs[p.i].mn]) : '';
+const ledByMat = nm => /LED|Neon|COB/i.test(nm) && /\d\s*(?:W|Вт)(?![A-Za-zА-Яа-я])/i.test(nm) && /\d\s*(?:V|В)(?![A-Za-zА-Яа-я])/i.test(nm);
+// изогнутая лента: куски по кубикам 60 мм, у каждого своё направление света и вдоль; прямая — null (как было)
+function ledChunks(pos) {
+  const A = new THREE.Vector3(), B = new THREE.Vector3(), C = new THREE.Vector3(), e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), tris = [];
+  let big = 0;
+  for (let i = 0; i + 2 < pos.count; i += 3) {
+    A.fromBufferAttribute(pos, i); B.fromBufferAttribute(pos, i + 1); C.fromBufferAttribute(pos, i + 2);
+    const nr = new THREE.Vector3().crossVectors(e1.subVectors(B, A), e2.subVectors(C, A)), ar = nr.length() / 2; if (ar < 1e-6) continue;
+    let top = 0, dir = null; for (const [P, Q] of [[A, B], [B, C], [C, A]]) { const l = P.distanceTo(Q); if (l > top) { top = l; dir = Q.clone().sub(P).normalize(); } }
+    const wd = 2 * ar / top;   // ширина грани поперёк длинного ребра: лицо ленты широкое, бок узкий — по площади нельзя, дуги мелко нарезаны
+    tris.push({ i, ar, wd, n: nr.normalize(), dir, c: A.clone().add(B).add(C).divideScalar(3) }); big = Math.max(big, wd);
+  }
+  // лицо ленты: прямая — все его грани смотрят в одну сторону или идут вдоль одной линии
+  const face = tris.filter(t => t.wd >= big * 0.6), n0 = face.length ? face[0].n : null, d0 = face.length ? face[0].dir : null;
+  if (!n0 || face.every(t => Math.abs(t.n.dot(n0)) > 0.99) || face.every(t => Math.abs(t.dir.dot(d0)) > 0.996)) return null;
+  const cells = new Map(), S = 60;
+  for (const t of tris) { const k = Math.floor(t.c.x / S) + ',' + Math.floor(t.c.y / S) + ',' + Math.floor(t.c.z / S); (cells.get(k) || cells.set(k, []).get(k)).push(t); }
+  const out = [];
+  for (const ts of cells.values()) {
+    const ref = ts.reduce((a, t) => t.wd > a.wd ? t : a), n = new THREE.Vector3(), ctr = new THREE.Vector3(); let w = 0;
+    for (const t of ts) { if (Math.abs(t.n.dot(ref.n)) > 0.8) n.addScaledVector(t.n, t.ar * Math.sign(t.n.dot(ref.n))); ctr.addScaledVector(t.c, t.ar); w += t.ar; }
+    if (n.lengthSq() < 1e-9 || !w) continue; n.normalize(); ctr.divideScalar(w);
+    const lt = ts.reduce((a, t) => Math.abs(t.dir.dot(n)) < 0.3 && (!a || t.ar > a.ar) ? t : a, null); if (!lt) continue;
+    const dir = lt.dir.clone().addScaledVector(n, -lt.dir.dot(n)).normalize();
+    let lo = 1e9, hi = -1e9; for (const t of ts) for (let k = 0; k < 3; k++) { const s = A.fromBufferAttribute(pos, t.i + k).sub(ctr).dot(dir); lo = Math.min(lo, s); hi = Math.max(hi, s); }
+    if (hi - lo > 0.5) out.push({ ctr, n, dir, lo, hi });
+  }
+  return out.length ? out : null;
 }
 function ledFind() {
   const ids = new Set(Object.keys(M.nft || {}).filter(k => /led\s*лент/i.test(String(M.nft[k]))).map(Number)), out = [];
-  if (!ids.size) return out;
-  for (const p of parts) {
-    if (!p.h.some(id => ids.has(id)) || !p.meshes.length) continue;
+  const isLed = p => p.meshes.length && (p.h.some(id => ids.has(id)) || ledByMat(ledMatName(p)));
+  const tapes = new Set(parts.filter(isLed));
+  for (const p of tapes) {
     const pos = p.meshes[0].geometry.attributes.position;
+    // светильник — соседи ленты по её сборке (профиль, линза): по блоку «Led лента» — его владелец, по материалу — свой блок
+    const bi = p.h.findIndex(id => ids.has(id)), up = bi >= 0 ? p.h[bi + 1] : p.h[0];
+    const fix0 = up === undefined ? [] : parts.filter(q => q !== p && !tapes.has(q) && q.h.includes(up)), fixL = fix0.length <= 6 ? fix0 : [];
+    const nm = ledMatName(p), kind = ledKind(nm), ch = ledChunks(pos);
+    if (ch) { for (const c of ch) out.push({ p, ...c, len: c.hi - c.lo, chunk: true, fix: fixL, name: nm, ...kind }); continue; }
     let best = 0, n = null, dir = null, top = 0;
     const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), nr = new THREE.Vector3();
     for (let i = 0; i + 2 < pos.count; i += 3) {
@@ -3815,10 +3964,7 @@ function ledFind() {
     if (!n || !dir) continue;
     const box = rawBox(p), ctr = box.getCenter(new THREE.Vector3()); let lo = 1e9, hi = -1e9;
     for (let i = 0; i < pos.count; i++) { const s = a.fromBufferAttribute(pos, i).sub(ctr).dot(dir); lo = Math.min(lo, s); hi = Math.max(hi, s); }
-    // светильник — соседи ленты по её сборке (профиль, линза): тени не бросают, линза светится
-    const up = p.h[p.h.findIndex(id => ids.has(id)) + 1], fix = up === undefined ? [] : parts.filter(q => q !== p && q.h.includes(up));
-    const nm = M.mnames && M.objs[p.i].mn !== undefined ? String(M.mnames[M.objs[p.i].mn]) : '';
-    out.push({ p, ctr, n, dir, lo, hi, len: hi - lo, fix: fix.length <= 6 ? fix : [], name: nm, ...ledKind(nm) });
+    out.push({ p, ctr, n, dir, lo, hi, len: hi - lo, fix: fixL, name: nm, ...kind });
   }
   return out;
 }
@@ -3833,7 +3979,17 @@ function ledFacing(s) {
   // есть линза в светильнике — свет выходит через неё, без догадок. Без этого лента в профиле без соседей рядом
   // (GOLA под верхним модулем у Володимира 23.11) светила как попало: из двух одинаковых лент одна вниз, другая вверх в шкаф
   const lens = s.fix.filter(q => rawBox(q) && (q.meshes.some(m => m.material.transparent) || /линз/i.test(String(q.n))));
-  if (lens.length) {
+  // кусок изогнутой ленты: линза и светильник — только их точки возле этого куска (у гнутого профиля центр коробки далеко в стороне)
+  const nearPts = qs => { const out = [], v = new THREE.Vector3(), side = s.n.clone().cross(s.dir).normalize();
+    for (const q of qs) for (const m of q.meshes) { const P = m.geometry.attributes.position;
+      for (let i = 0; i < P.count; i++) { s.p.g.worldToLocal(q.g.localToWorld(v.fromBufferAttribute(P, i))); const r = v.clone().sub(s.ctr), a = r.dot(s.dir);
+        if (a >= s.lo - 5 && a <= s.hi + 5 && Math.abs(r.dot(side)) < 40 && Math.abs(r.dot(s.n)) < 60) out.push(r); } }
+    return out; };
+  if (s.chunk) {
+    const lp = nearPts(lens);
+    if (lp.length) { const m = lp.reduce((a, r) => a + r.dot(s.n), 0) / lp.length; if (Math.abs(m) > 0.3) { if (m < 0) s.n.negate(); } else { const up = near(1), dn = near(-1); if (up < dn) s.n.negate(); } }
+    else { const up = near(1), dn = near(-1); if (up < dn) s.n.negate(); }
+  } else if (lens.length) {
     const lc = new THREE.Vector3();
     for (const q of lens) lc.add(s.p.g.worldToLocal(q.g.localToWorld(rawBox(q).getCenter(new THREE.Vector3()))));
     lc.divideScalar(lens.length);
@@ -3858,7 +4014,8 @@ function ledFacing(s) {
   // свет выходит за светильником: сразу за самой дальней его точкой по направлению света
   s.out = 12;
   const v = new THREE.Vector3();
-  for (const q of s.fix) if (!q.isF) for (const m of q.meshes) { const P = m.geometry.attributes.position; for (let i = 0; i < P.count; i++) s.out = Math.max(s.out, v.fromBufferAttribute(P, i).sub(s.ctr).dot(s.n) + 6); }
+  if (s.chunk) { for (const r of nearPts(s.fix.filter(q => !q.isF))) s.out = Math.max(s.out, r.dot(s.n) + 6); }
+  else for (const q of s.fix) if (!q.isF) for (const m of q.meshes) { const P = m.geometry.attributes.position; for (let i = 0; i < P.count; i++) s.out = Math.max(s.out, v.fromBufferAttribute(P, i).sub(s.ctr).dot(s.n) + 6); }
 }
 function ledGlowTex() {
   const c = document.createElement('canvas'); c.width = 16; c.height = 128; const x = c.getContext('2d'), g = x.createLinearGradient(0, 0, 0, 128);
@@ -3874,7 +4031,7 @@ function ledPrepare() {
   if (LED.simple) {
     const tex = ledGlowTex();
     for (const s of LED.strips) {
-      const g = new THREE.Mesh(new THREE.PlaneGeometry(s.len + 120, 300), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0, side: THREE.DoubleSide }));
+      const g = new THREE.Mesh(new THREE.PlaneGeometry(s.len + (s.chunk ? 10 : 120), 300), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0, side: THREE.DoubleSide }));
       const X = s.dir.clone(), Z = s.n.clone(), Y = Z.clone().cross(X);
       g.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(X, Y, Z));
       g.position.copy(s.ctr).addScaledVector(X, (s.lo + s.hi) / 2).addScaledVector(Z, 1.5); g.visible = false; g.raycast = () => {}; s.p.g.add(g); s.glow = g;
@@ -4047,7 +4204,7 @@ function ledSample() {
 }
 // ползунок и колесо: готовый свет только умножается, ничего не считается заново
 function ledLive() { if (!LED.on) return; ledEmit(); ledUniforms(); if (LED.simple) ledApply(); need(); }
-function ledSet(on) { if (on) ledPrepare(); LED.on = on; if (!LED.shown) LED.n = 0; ledApply(); }
+function ledSet(on) { if (on && NOTE.on) noteSet(false); if (on) ledPrepare(); LED.on = on; if (!LED.shown) LED.n = 0; ledApply(); }
 // цветовое колесо RGB-ленты: кольцо над кнопкой, тянешь — меняется цвет свечения
 function ledWheel() {
   const c = document.createElement('canvas'); c.id = 'ledW'; c.width = c.height = 240; c.style.cssText = 'display:none;position:fixed;width:120px;height:120px;z-index:30;cursor:pointer;touch-action:none';
@@ -4183,6 +4340,7 @@ function placeFind() {
   if (TOUCH) b.style.right = (16 + s.r + $('vcube').offsetWidth) + 'px';
 }
 function goPart(i) {
+  if (NOTE.on) noteSet(false);                              // поиск — свой оранжевый, с подсветкой заметок не смешивать
   const p = parts[i];
   if (hideFac && p.isDoor) { hideFac = false; setOn('bFac', false); applyVis(); }
   if (!effVisible(p)) showAll();
@@ -4226,6 +4384,139 @@ function wireFind() {
   };
   q.addEventListener('input', () => { clearTimeout(t); res.replaceChildren(); t = setTimeout(run, 700); });
   q.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Enter') { clearTimeout(t); run(); } else if (e.key === 'Escape') close(); });
+}
+
+// ---------------- заметки конструктора (Алексей 30.11) ----------------
+// Список: заметка проекта («загальне по замовленню»), заметки сборочных единиц и блоков, заметки деталей. Одинаковый текст
+// на одном и том же наборе деталей — один раз (блок-деталь бывает и узлом, и объектом).
+function noteBuild() {
+  const L = [], seen = new Set();
+  const add = (text, idx, title, kind, ref) => {
+    const key = text + '|' + idx.join(',');
+    if (seen.has(key)) return; seen.add(key);
+    L.push({ text, idx, title, kind, ref });
+  };
+  if (M.mnote) L.push({ text: M.mnote, idx: [], title: 'загальне по замовленню', kind: 'm' });
+  const nn = M.nnote || {};
+  for (const k in nn) {
+    const id = +k, idx = partsUnder(id); if (!idx.length) continue;
+    add(nn[k], idx, (M.names[id] || '(без назви)') + (M.ndes && M.ndes[id] ? ' · № ' + M.ndes[id] : ''), 'n', id);
+  }
+  parts.forEach((p, i) => { const t = M.objs[i] && M.objs[i].nt; if (t) add(t, [i], (p.n || '(без назви)') + (p.d ? ' · № ' + p.d : ''), 'p', i); });
+  NOTE.list = L;
+}
+function noteLook(on) {
+  NOTE.set.forEach(i => {
+    const p = parts[i]; if (!p) return;
+    p.noteOn = on;
+    for (const x of p.meshes) {
+      if (on) { if (!x.userData.noteMat) x.userData.noteMat = x.material; x.material = NOTE_MAT; x.renderOrder = 19; }
+      else if (x.userData.noteMat) { x.material = x.userData.noteMat; delete x.userData.noteMat; x.renderOrder = 0; }
+    }
+  });
+}
+function noteSet(on) {
+  if (on === NOTE.on || (on && drawOn)) return;
+  if (on) {
+    findOff(); if (LED.on) { ledSet(false); setOn('bLed', false); }
+    NOTE.prev = curMode; NOTE.on = true; NOTE.cur = -1; NOTE.all = !TOUCH;
+    NOTE.set = new Set(); for (const n of NOTE.list) for (const i of n.idx) NOTE.set.add(i);
+    noteLook(true); mode(2);
+    $('nnote').classList.add('show'); noteRender();
+  } else {
+    NOTE.on = false; noteLook(false); mode(NOTE.prev);
+    $('nnote').classList.remove('show'); $('nmarks').replaceChildren();
+  }
+  need();
+}
+// перейти к заметке k: её детали видны, выделены, камера подлетает с обстановкой вокруг (как поиск)
+function noteGo(k) {
+  const n = NOTE.list[k]; if (!n) return;
+  NOTE.cur = k;
+  if (n.idx.length) {
+    if (hideFac && n.idx.some(i => parts[i].isDoor)) { hideFac = false; setOn('bFac', false); applyVis(); }
+    if (n.idx.some(i => !effVisible(parts[i]))) showAll();
+    NOTE.going = true;
+    if (n.kind === 'n') selectNode(n.ref); else selectPart(n.idx[0], -1);
+    NOTE.going = false;
+    const b = new THREE.Box3(); for (const i of n.idx) b.expandByObject(parts[i].g);
+    const sz = b.getSize(V3()); b.expandByScalar(Math.max(250, Math.max(sz.x, sz.y, sz.z) * 0.35));
+    fitBox(b);
+  }
+  noteRender();
+}
+// касание / щелчок по детали при включённых заметках: её заметка (самая узкая — деталь раньше блока) в панели
+function notePick() {
+  if (NOTE.going || !selSet.length) return;
+  let best = -1, bn = 1e9;
+  NOTE.list.forEach((n, k) => {
+    if (!n.idx.length) return;
+    const hit = selNode !== null ? (n.kind === 'n' && n.ref === selNode) : n.idx.includes(selSet[0]);
+    if (hit && n.idx.length < bn) { best = k; bn = n.idx.length; }
+  });
+  if (best >= 0 && best !== NOTE.cur) { NOTE.cur = best; noteRender(); }
+}
+function noteRender() {
+  const L = NOTE.list, k = NOTE.cur, cur = $('nnCur'), all = $('nnAll');
+  $('nnK').textContent = k >= 0 ? (k + 1) + ' / ' + L.length : 'нотатки: ' + L.length;
+  const row = (n, j) => {
+    const r = document.createElement('div'); r.className = 'nnr' + (j === k ? ' on' : '');
+    r.innerHTML = '<i></i><div><p></p><span></span></div>';
+    r.children[0].textContent = j + 1; r.querySelector('p').textContent = n.text; r.querySelector('span').textContent = n.title;
+    r.onclick = e => { e.stopPropagation(); noteGo(j); };
+    return r;
+  };
+  cur.replaceChildren(); all.replaceChildren();
+  if (k >= 0 && !NOTE.all) cur.appendChild(row(L[k], k));
+  else if (k < 0 && !NOTE.all) { const m = document.createElement('div'); m.className = 'nmsg'; m.textContent = '▶ — до першої нотатки, ☰ — список'; cur.appendChild(m); }
+  if (NOTE.all) L.forEach((n, j) => all.appendChild(row(n, j)));
+  setOn('nnList', NOTE.all);
+  const curSet = new Set(k >= 0 ? L[k].idx : []);
+  NOTE.set.forEach(i => { for (const x of parts[i].meshes) if (x.userData.noteMat) { const c = curSet.has(i); x.material = c ? NOTE_CUR : NOTE_MAT; x.renderOrder = c ? 21 : 19; } });
+  notePlace(); noteMarks(); need();
+  if (NOTE.all && k >= 0) { const r = all.children[k]; if (r) r.scrollIntoView({ block: 'nearest' }); }
+}
+// компьютер — вверху слева; телефон — внизу над значками (вверху карточка детали)
+function notePlace() {
+  const b = $('nnote'), s = safe();
+  b.style.left = (10 + s.l) + 'px';
+  if (TOUCH) { b.style.right = (10 + s.r) + 'px'; b.style.top = 'auto'; b.style.bottom = (innerHeight - barTop() + 8) + 'px'; }
+  else { b.style.top = (12 + s.t) + 'px'; b.style.bottom = 'auto'; }
+}
+// номера заметок на модели — кружок в середине её деталей; касание — к этой заметке
+function noteMarks() {
+  const box = $('nmarks'); if (!NOTE.on) { box.replaceChildren(); return; }
+  if (box.children.length !== NOTE.list.length) {
+    box.replaceChildren();
+    NOTE.list.forEach((n, j) => {
+      const m = document.createElement('button'); m.className = 'nmk'; m.textContent = j + 1; m.title = n.text;
+      m.addEventListener('pointerdown', e => e.stopPropagation());
+      m.onclick = e => { e.stopPropagation(); noteGo(j); };
+      box.appendChild(m);
+    });
+  }
+  const b = new THREE.Box3(), c = V3();
+  NOTE.list.forEach((n, j) => {
+    const m = box.children[j];
+    if (!n.idx.length || !n.idx.some(i => effVisible(parts[i]))) { m.style.display = 'none'; return; }
+    b.makeEmpty(); for (const i of n.idx) b.expandByObject(parts[i].g);
+    b.getCenter(c).project(cam);
+    if (c.z > 1 || c.z < -1) { m.style.display = 'none'; return; }
+    m.style.display = ''; m.classList.toggle('on', j === NOTE.cur);
+    m.style.left = ((c.x + 1) / 2 * innerWidth) + 'px'; m.style.top = ((1 - c.y) / 2 * innerHeight) + 'px';
+  });
+}
+function wireNotes() {
+  noteBuild();
+  $('nnPrev').innerHTML = ICON.prev; $('nnNext').innerHTML = ICON.next; $('nnList').innerHTML = ICON.list; $('nnX').innerHTML = ICON.x;
+  $('nnPrev').title = 'попередня'; $('nnNext').title = 'наступна'; $('nnList').title = 'список усіх'; $('nnX').title = 'сховати нотатки';
+  const N = () => NOTE.list.length;
+  $('nnPrev').onclick = e => { e.stopPropagation(); noteGo(NOTE.cur <= 0 ? N() - 1 : NOTE.cur - 1); };
+  $('nnNext').onclick = e => { e.stopPropagation(); noteGo(NOTE.cur < 0 || NOTE.cur >= N() - 1 ? 0 : NOTE.cur + 1); };
+  $('nnList').onclick = e => { e.stopPropagation(); NOTE.all = !NOTE.all; noteRender(); };
+  $('nnX').onclick = e => { e.stopPropagation(); noteSet(false); };
+  $('nnote').addEventListener('pointerdown', e => e.stopPropagation());
+  addEventListener('resize', () => { if (NOTE.on) notePlace(); });
 }
 
 // ---------------- чертёж детали во весь экран (монтажники 30.10, ТЗ 4.3) ----------------
@@ -4798,7 +5089,7 @@ function dimHere(dm, any) {
 
 function setDraw(on) {
   if (on === drawOn) return;
-  if (on) { closePop(); findOff(); mode(1); if (ruler) stopRuler(); }
+  if (on) { closePop(); findOff(); if (NOTE.on) noteSet(false); mode(1); if (ruler) stopRuler(); }
   else metalOff();                                          // из листа металла — вернуть спрятанное
   if (on && LED.on) ledSet(false);
   drawOn = on;
@@ -4991,7 +5282,7 @@ function drawOverlay() {
   if (preview && !preview.lead) { const g = dimPrims(preview, toScr, k); if (g) h += dimSvg(g, k, { prev: true }); }
   // выноски этого листа и этого вида: автоматические металла и поставленные рукой (тема 60) — и на обычном листе
   if (sheetC) { const vk = viewKey(); mnotes.forEach((n, i) => { if ((n.mk ?? null) === metalCur && n.vk === vk) h += noteSvg(n, toScr, k, false, i); }); }
-  if (tpts.length && drawTool === 'lead' && preview && preview.lead) { const a = toScr(tpts[0]), b = preview.lead; h += `<path d="M${a[0]} ${a[1]}L${b[0]} ${b[1]}" stroke="#7aa7e0" stroke-width="1.5" stroke-dasharray="6 3" fill="none"/>`; }
+  if (tpts.length && (drawTool === 'lead' || drawTool === 'pos' || SYM_TOOLS.includes(drawTool)) && preview && preview.lead) { const a = toScr(tpts[0]), b = preview.lead, sd = b[0] >= a[0] ? 1 : -1; h += `<path d="M${a[0]} ${a[1]}L${b[0]} ${b[1]}h${sd * 14 * k}" stroke="#1f6fe0" stroke-width="1.5" fill="none"/><circle cx="${a[0]}" cy="${a[1]}" r="3" fill="#1f6fe0"/>`; }
   if (metalCur !== null && sheetC) {                        // лист металла: колонка примечаний
     const un = metal && metal.units.find(x => x.u === metalCur);
     if (un && un.marks) for (const m of un.marks[viewKey()] || []) h += holeMarkSvg(m, toScr, k);
@@ -5121,14 +5412,14 @@ function wireOverlay() {
         const di = +bi.split(':')[1], d0 = un.dets && un.dets[di]; if (!d0) return;
         if (e.button === 2) { pushUndo(); un.dets.splice(di, 1); drawOverlay(); return; }
         if (e.button !== 0) return;
-        const r0 = d0.r / drawN, lp0 = d0.lp || [r0 * 0.707 + 4, -(r0 * 0.707 + 4)];
+        detSel = d0; const r0 = d0.r / drawN, lp0 = d0.lp || [r0 * 0.707 + 4, -(r0 * 0.707 + 4)];
         dr = { blk: bi, un, x: e.clientX, y: e.clientY, moved: false, p0: { x: 0, y: 0, lp: lp0.slice(), c: d0.c.slice(), r: d0.r, mx: e.clientX, my: e.clientY } }; return;
       }
       if (bi.startsWith('dv:') || bi.startsWith('dvs:')) {     // выносной элемент: тянуть, уголок — масштаб, правая — удалить
         const di = +bi.split(':')[1], d0 = un.dets && un.dets[di]; if (!d0) return;
         if (e.button === 2) { pushUndo(); un.dets.splice(di, 1); drawOverlay(); return; }
         if (e.button !== 0) return;
-        dr = { blk: bi, cr: e.target.dataset.cr || 'br', un, x: e.clientX, y: e.clientY, moved: false, p0: { x: d0.pos[0], y: d0.pos[1], S: d0.S, R: d0.r / drawN * d0.S } }; return;
+        detSel = d0; dr = { blk: bi, cr: e.target.dataset.cr || 'br', un, x: e.clientX, y: e.clientY, moved: false, p0: { x: d0.pos[0], y: d0.pos[1], S: d0.S, R: d0.r / drawN * d0.S } }; drawOverlay(); return;
       }
       if (bi.startsWith('td:') || bi.startsWith('tn:')) {      // размер / выноска рукой на трубе
         const arr = bi.startsWith('td:') ? un.tdim : un.tnote, it = arr && arr[+bi.slice(3)]; if (!it) return;
@@ -5248,11 +5539,12 @@ function wireOverlay() {
 // инструменты «нажал и потянул» — без прицела по углам
 const PRESS = new Set(['mod', 'fac', 'easy']);
 const snapTool = () => !!drawTool && drawTool !== 'gab' && !PRESS.has(drawTool);
+const toolCur = dflt => !snapTool() ? dflt : (drawTool === 'detail' || drawTool === 'lead' || drawTool === 'pos' || SYM_TOOLS.includes(drawTool)) ? 'crosshair' : 'none';
 function setTool(t) {
   drawTool = t; tpts = []; tAxis = null; chainPrev = null; preview = null; sd = null; cd = null; detT = null; hideHover();
   if ($('dsvg')) $('dsvg').classList.toggle('tooling', !!t);
   if (PRESS.has(t)) mcReset(); else mc = null;
-  cv.style.cursor = snapTool() ? 'none' : '';
+  cv.style.cursor = toolCur('');
   $('st').textContent = t ? L('h_' + t) : '';
   syncPanel(); drawOverlay();
 }
@@ -8936,7 +9228,12 @@ function variantSwitch(i, make) {
 // линии вида берутся один раз и хранятся от середины вида, поэтому блок живёт при сдвиге вида; сменился масштаб листа или
 // модель — берутся заново. Блок тянется, масштаб — за уголок (по ряду), правая кнопка — удалить. Хранится в правках листа.
 const DET_LET = 'АБВГДЕЖИКЛМНПРСТ', DET_T = [0.2, 0.5, 1, 2, 2.5, 4, 5, 10];   // DET_T — «1:N» выносного элемента (0,5 = 2:1)
-const detCache = new WeakMap(); let detT = null, detQ = 0;
+const detCache = new WeakMap(); let detT = null, detQ = 0, detSel = null;   // detSel — выбранный выносной элемент (Delete — удалить)
+window.addEventListener('keydown', e => {
+  if ((e.key !== 'Delete' && e.key !== 'Backspace') || !detSel || !drawOn || !metal || metalCur === null || /INPUT|TEXTAREA|SELECT/.test((e.target && e.target.tagName) || '')) return;
+  const un = metalData().all.find(q => q.u === metalCur), i = un && un.dets ? un.dets.indexOf(detSel) : -1; if (i < 0) { detSel = null; return; }
+  e.preventDefault(); pushUndo(); un.dets.splice(i, 1); detSel = null; drawOverlay();
+});
 const detLabel = (d, n) => { const t = n / d.S; return d.letter + ' (' + (t >= 1 ? '1:' + fmtN(Math.round(t * 100) / 100) : fmtN(Math.round(100 / t) / 100) + ':1') + ')'; };
 function detailLines(un, d, lazy) {
   const n = drawN, vw = metalViews(un), w = vw.find(q => q.v === d.v); if (!w) return null;
@@ -8981,9 +9278,9 @@ function detailSvg(un, o, k, ui) {
         (L.hid ? `<path transform="${tr}" d="${L.hid}" fill="none" stroke="#555555" stroke-width="${f(0.13 / d.S)}" stroke-dasharray="${f(1.6 / d.S)} ${f(0.9 / d.S)}"/>` : '') +
         `<path transform="${tr}" d="${L.vis}" fill="none" stroke="#000000" stroke-width="${f(0.3 / d.S)}" stroke-linecap="round"/></g>`;
     }
-    s += `<circle cx="${f(X)}" cy="${f(Y)}" r="${f(R * k)}" fill="none" stroke="#000000" stroke-width="${f(sw)}"/>` +
+    s += `<circle cx="${f(X)}" cy="${f(Y)}" r="${f(R * k)}" fill="none" stroke="${ui && d === detSel ? '#1f6fe0' : '#000000'}" stroke-width="${f(ui && d === detSel ? 2 : sw)}"/>` +
       `<text x="${f(X)}" y="${f(Y - (R + 2.5) * k)}" font-family="${DFONT}" font-size="${f(5.5 * k)}" fill="#000000" text-anchor="middle">${esc(detLabel(d, n))}</text>`;
-    if (ui) s += `<circle class="bh" data-b="dv:${i}" cx="${f(X)}" cy="${f(Y)}" r="${f(R * k)}" style="fill:none;stroke:transparent;stroke-width:11px;pointer-events:stroke"/><rect class="bh" data-b="dv:${i}" x="${f(X - 14 * k)}" y="${f(Y - (R + 8) * k)}" width="${f(28 * k)}" height="${f(7 * k)}"/>` + grips4(`data-b="dvs:${i}"`, X - R * k, Y - R * k, X + R * k, Y + R * k);
+    if (ui) s += `<circle class="bh" data-b="dv:${i}" cx="${f(X)}" cy="${f(Y)}" r="${f(R * k)}" /><rect class="bh" data-b="dv:${i}" x="${f(X - 14 * k)}" y="${f(Y - (R + 8) * k)}" width="${f(28 * k)}" height="${f(7 * k)}"/>` + grips4(`data-b="dvs:${i}"`, X - R * k, Y - R * k, X + R * k, Y + R * k);
   });
   return s;
 }
@@ -9957,6 +10254,7 @@ function loop() {
   dirty = false;
   rend.render(scene, cam);
   if (drawOn) thumbTick();
+  if (NOTE.on) noteMarks();
 }
 (window.__MODEL ? Promise.resolve(window.__MODEL)
   : fetch('./model.json?v=' + Date.now(), { cache: 'no-store' }).then(r => { if (!r.ok) throw new Error('файл моделі не знайдено (' + r.status + ')'); return r.json(); }))
